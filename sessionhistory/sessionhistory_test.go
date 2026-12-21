@@ -3,6 +3,7 @@ package sessionhistory
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -17,6 +18,7 @@ import (
 	"github.com/lightchain/pkg/chain/bindings"
 	"github.com/lightchain/pkg/crypto"
 	"github.com/lightchain/pkg/promptenv"
+	"github.com/lightchain/pkg/publicresp"
 )
 
 // listerFunc lists a session's jobs from a fake chain's JobSubmitted events.
@@ -186,4 +188,95 @@ func TestBuild_LeavesOutAnAnswerMinedAfterTheJobWasSubmitted(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Len(t, turns, 4, "an answer mined in the job's own submit block is replayed")
+}
+
+// publicPrompt is a v4 public-output envelope with its prompt in text.
+func publicPrompt(text string) string {
+	return `{"v":4,"text":"` + text + `","output":"public","params":{"numCtx":2048,"numPredict":64},` +
+		`"salt":"0x0102030405060708091011121314151617181920212223242526272829303132"}`
+}
+
+// publicR is the R a worker commits for a public-output job: plaintext, not
+// session-key ciphertext.
+func publicR(t *testing.T, prompt string, output json.RawMessage, answer *string) []byte {
+	t.Helper()
+	format := publicresp.ZeroHash
+	if output != nil {
+		var err error
+		format, err = publicresp.FormatHash(json.RawMessage(`{"type":"object"}`))
+		require.NoError(t, err)
+	}
+	r, err := publicresp.Encode(publicresp.Response{
+		V:          publicresp.Version,
+		PromptHash: publicresp.PromptHash([]byte(prompt)),
+		FormatHash: format,
+		Params:     publicresp.Params{Model: "m", NumCtx: 2048, NumPredict: 64, Seed: 42},
+		Valid:      output != nil,
+		Output:     output,
+		Answer:     answer,
+	})
+	require.NoError(t, err)
+	return r
+}
+
+// addPublic adds a public-output job: its prompt encrypted like any other,
+// its answer blob R in the clear.
+func (c *chainJobs) addPublic(id uint64, prompt string, r []byte) {
+	c.add(id, prompt, "")
+	c.blobs[c.jobs[id][1]] = r
+}
+
+// A public-output job's answer blob is R in plaintext. Replaying it decodes
+// R rather than decrypting it, so a public-output conversation with its
+// prompts in text can go on past its first job: the answer turn is R's
+// answer, or its output for a format job.
+func TestBuild_ReplaysAPublicOutputJobsAnswerFromR(t *testing.T) {
+	t.Parallel()
+	key := bytes.Repeat([]byte{7}, 32)
+	c := &chainJobs{t: t, sessionKey: key, blobs: map[common.Hash][]byte{}, jobs: map[uint64][2]common.Hash{}}
+	four := "4"
+	p20, p40 := publicPrompt("what is 2+2?"), publicPrompt("and as json?")
+	c.addPublic(20, p20, publicR(t, p20, nil, &four))
+	c.addPublic(40, p40, publicR(t, p40, json.RawMessage(`{"n":4}`), nil))
+	c.add(60, "private question", "private answer")
+
+	turns, err := Build(context.Background(), c, c, key, []uint64{20, 40, 60}, 1000)
+
+	require.NoError(t, err)
+	assert.Equal(t, []promptenv.Message{
+		{Role: "user", Content: "what is 2+2?"},
+		{Role: "assistant", Content: "4"},
+		{Role: "user", Content: "and as json?"},
+		{Role: "assistant", Content: `{"n":4}`},
+		{Role: "user", Content: "private question"},
+		{Role: "assistant", Content: "private answer"},
+	}, turns)
+}
+
+// A prior job's blob that cannot be read, a public answer that is not R or a
+// private one that does not decrypt, fails the history with ErrUnreadable: it
+// reads the same on every attempt, so retrying cannot help.
+func TestBuild_AnUnreadableAnswerFailsWithErrUnreadable(t *testing.T) {
+	t.Parallel()
+	key := bytes.Repeat([]byte{7}, 32)
+	for name, add := range map[string]func(c *chainJobs){
+		"public answer that is not R": func(c *chainJobs) {
+			c.addPublic(20, publicPrompt("q"), []byte("not R"))
+		},
+		"private answer that does not decrypt": func(c *chainJobs) {
+			c.add(20, "q", "a")
+			c.blobs[c.jobs[20][1]] = []byte("plaintext, not ciphertext")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := &chainJobs{t: t, sessionKey: key, blobs: map[common.Hash][]byte{}, jobs: map[uint64][2]common.Hash{}}
+			add(c)
+
+			_, err := Build(context.Background(), c, c, key, []uint64{20}, 1000)
+
+			require.ErrorIs(t, err, ErrUnreadable)
+			assert.Contains(t, err.Error(), "job 20")
+		})
+	}
 }
