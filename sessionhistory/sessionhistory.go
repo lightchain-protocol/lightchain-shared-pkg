@@ -6,6 +6,7 @@ package sessionhistory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/lightchain/pkg/chain/bindings"
 	"github.com/lightchain/pkg/crypto"
 	"github.com/lightchain/pkg/promptenv"
+	"github.com/lightchain/pkg/publicresp"
 	"github.com/lightchain/pkg/searchaug"
 )
 
@@ -32,6 +34,12 @@ import (
 //   - devnet: the beacon node's --blob-retention-epochs flag, over the
 //     preset's 4096 epochs (~13.7 h) that its chain config keeps.
 const LookbackBlocks = 50000
+
+// ErrUnreadable marks an earlier job's blob that was fetched but cannot be
+// read: a prompt or private answer that does not decrypt with the session's
+// key, or a public answer that is not R. It reads the same on every attempt,
+// so a caller need not retry.
+var ErrUnreadable = errors.New("unreadable blob")
 
 // Lister lists a session's jobs from the chain.
 type Lister interface {
@@ -73,10 +81,15 @@ type Jobs interface {
 // cannot know. A self-contained job and its answer are left out too: it was
 // another conversation in the same session. Any fetch or decrypt failure
 // fails the whole history, so no caller serves or judges a job on part of
-// one.
+// one; a blob fetched but unreadable fails it with ErrUnreadable.
 //
-// Blobs are decrypted with the current session's key, so a job id from
-// another session fails to decrypt rather than leak into this one.
+// A public-output job's answer blob is its public response R in plaintext,
+// not session-key ciphertext (see publicresp): it is decoded as R, and the
+// answer turn is R's answer, or its output for a job with a format.
+//
+// Prompts and private answers are decrypted with the current session's key,
+// so a job id from another session fails to decrypt rather than leak into
+// this one.
 func Build(
 	ctx context.Context,
 	jobs Jobs,
@@ -91,6 +104,7 @@ func Build(
 		if err != nil {
 			return nil, fmt.Errorf("get blob hashes for job %d: %w", jobID, err)
 		}
+		public := false
 		if promptHash != (common.Hash{}) {
 			prompt, err := fetchDecrypt(ctx, blobs, sessionKey, promptHash, promptBlock)
 			if err != nil {
@@ -101,13 +115,22 @@ func Build(
 				continue
 			}
 			turns = append(turns, turn)
+			public = isPublic(prompt)
 		}
 		if responseHash != (common.Hash{}) && completionBlock <= submitBlock {
-			response, err := fetchDecrypt(ctx, blobs, sessionKey, responseHash, completionBlock)
+			var answer string
+			if public {
+				answer, err = fetchPublicAnswer(ctx, blobs, responseHash, completionBlock)
+			} else {
+				var response []byte
+				if response, err = fetchDecrypt(ctx, blobs, sessionKey, responseHash, completionBlock); err == nil {
+					answer = searchaug.DecodeResponse(response).Answer
+				}
+			}
 			if err != nil {
 				return nil, fmt.Errorf("response of job %d: %w", jobID, err)
 			}
-			turns = append(turns, promptenv.Message{Role: "assistant", Content: searchaug.DecodeResponse(response).Answer})
+			turns = append(turns, promptenv.Message{Role: "assistant", Content: answer})
 		}
 	}
 	return turns, nil
@@ -120,9 +143,39 @@ func fetchDecrypt(ctx context.Context, blobs blob.BlobFetcher, sessionKey []byte
 	}
 	plain, err := crypto.Decrypt(sessionKey, b)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt: %w", err)
+		return nil, fmt.Errorf("%w: decrypt: %w", ErrUnreadable, err)
 	}
 	return plain, nil
+}
+
+// fetchPublicAnswer reads a public-output job's answer blob, R in plaintext:
+// R's answer, or its output (canonical JSON) for a job with a format.
+func fetchPublicAnswer(ctx context.Context, blobs blob.BlobFetcher, hash common.Hash, block uint64) (string, error) {
+	b, err := blobs.FetchBlob(ctx, hash, block)
+	if err != nil {
+		return "", fmt.Errorf("fetch blob: %w", err)
+	}
+	r, err := publicresp.Decode(b)
+	if err != nil {
+		return "", fmt.Errorf("%w: decode public response: %w", ErrUnreadable, err)
+	}
+	if r.Answer != nil {
+		return *r.Answer, nil
+	}
+	return string(r.Output), nil
+}
+
+// isPublic reports whether a decrypted prompt is a public-output envelope,
+// whose answer the worker committed as R in plaintext. A public job never
+// searches (the worker refuses it), but the prompt is unwrapped the way
+// Replay unwraps it all the same.
+func isPublic(prompt []byte) bool {
+	text, _, err := searchaug.DecodePrompt(prompt)
+	if err != nil {
+		return false
+	}
+	env, err := promptenv.Decode([]byte(text))
+	return err == nil && env.Public()
 }
 
 // FilterSessionJobs is SessionJobIDs over the JobRegistry's JobSubmitted
